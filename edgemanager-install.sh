@@ -294,6 +294,41 @@ missing_node_dependencies()
   done
 }
 
+# Checks quickly whether any of this machine's package sources can be reached. apt can't be relied on for this: its
+# timeouts apply to each connection attempt and it tries every source and address in turn, which takes many minutes
+# on a network that drops traffic, and it exits successfully even when every source failed. Only the connection
+# matters, so an HTTP error still counts as reachable (wget exits 4 only for network failures), and each probe has a
+# hard limit since wget also tries every address of a host.
+package_sources_reachable()
+{
+  # (not -qq, which hides the URIs)
+  URIS=$(apt-get update --print-uris 2>/dev/null | sed -n "s/^'\([^']*\)'.*/\1/p")
+  # A local source (file:, cdrom: etc.) needs no network
+  if [ -n "$(echo "$URIS" | grep -Ev '^$|^(https?|ftp)://')" ]; then
+    return 0
+  fi
+  for HOST_URI in $(echo "$URIS" | sed -En 's#^((https?|ftp)://[^/]*/).*#\1#p' | sort -u); do
+    timeout -k 5 15 wget -q --spider --timeout=10 --tries=1 "$HOST_URI"
+    RC=$?
+    if [ $RC -ne 4 ] && [ $RC -ne 124 ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Installs packages from the distro's package sources, if the machine can reach them
+# Args: packages
+install_from_package_sources()
+{
+  if ! package_sources_reachable; then
+    log "WARNING: Unable to reach this machine's package sources" >&3
+    return
+  fi
+  apt-get update -qq
+  apt-get install -y -qq "$@"
+}
+
 # Checks a node package's dependencies are installed, installing missing ones from the distro's package sources
 # unless only checking, so a node without network access gets a clear error before anything is changed
 # Args: edgemanager-node deb, "check" to only check
@@ -302,7 +337,7 @@ check_node_dependencies()
   MISSING=$(missing_node_dependencies "$1")
   if [ -n "$MISSING" ] && [ "$2" != "check" ]; then
     log "Installing packages required by the node components: $(echo $MISSING)" >&3
-    apt-get install -y -qq $MISSING
+    install_from_package_sources $MISSING
     MISSING=$(missing_node_dependencies "$1")
   fi
   if [ -n "$MISSING" ]; then
@@ -414,13 +449,6 @@ install_node()
     exit 0
   fi
 
-  # Packages come from the Edge Manager server's node-components bundle (or a local copy of one) rather than the
-  # IOTech repo. Package source lookups are bounded so a node without network access doesn't stall on them.
-  APT_UPDATE_OPTS=""
-  if [ -n "$SERVER_URL" ] || [ -n "$LOCAL_DIR" ]; then
-    APT_UPDATE_OPTS="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
-  fi
-
   # With packages from a server bundle or local directory, the version installed is theirs, not this script's VER
   if [ -n "$SERVER_URL" ]; then
     log "Starting node install on $DIST - $ARCH, from the Edge Manager server" >&3
@@ -474,33 +502,43 @@ install_node()
   fi
 
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq $APT_UPDATE_OPTS
-  apt-get install -y -qq wget ca-certificates curl gnupg lsb-release gettext-base
-
-  show_progress 5
-
   DIST_NAME=$(get_dist_name "$DIST")
   DIST_NUM=$(get_dist_num "$DIST")
   DIST_TYPE=$(get_dist_type "$DIST")
   DIST_ARCH=$(get_dist_arch "$ARCH")
 
-  show_progress 10
-  check_docker_and_compose
-
   PACKAGE_DIR=""
-  if [ -n "$SERVER_URL" ]; then
-    download_server_packages "$DIST_NAME" "$DIST_ARCH"
-  elif [ -n "$LOCAL_DIR" ]; then
-    PACKAGE_DIR="$LOCAL_DIR"
-    verify_package_dir "$PACKAGE_DIR"
-    NODE_DEB=$(cd "$PACKAGE_DIR" && ls edgemanager-node-*.deb 2>/dev/null | head -1)
-    if [ -z "$NODE_DEB" ]; then
-      log "No edgemanager-node package in $PACKAGE_DIR" >&3
-      exit 1
+  if [ -n "$SERVER_URL" ] || [ -n "$LOCAL_DIR" ]; then
+    # Packages come from the Edge Manager server's node-components bundle (or a local copy of one), so the node may
+    # have no access to its distro's package sources: check Docker before anything that could need them, and only use
+    # them if a dependency of the node packages is missing
+    show_progress 5
+    check_docker_and_compose
+
+    show_progress 10
+    if [ -n "$SERVER_URL" ]; then
+      download_server_packages "$DIST_NAME" "$DIST_ARCH"
+    else
+      PACKAGE_DIR="$LOCAL_DIR"
+      verify_package_dir "$PACKAGE_DIR"
+      NODE_DEB=$(cd "$PACKAGE_DIR" && ls edgemanager-node-*.deb 2>/dev/null | head -1)
+      if [ -z "$NODE_DEB" ]; then
+        log "No edgemanager-node package in $PACKAGE_DIR" >&3
+        exit 1
+      fi
+      NODE_VER=$(echo "$NODE_DEB" | sed 's/^edgemanager-node-\(.*\)_[^_]*\.deb$/\1/')
+      log "Installing node packages ($NODE_VER) from $PACKAGE_DIR" >&3
     fi
-    NODE_VER=$(echo "$NODE_DEB" | sed 's/^edgemanager-node-\(.*\)_[^_]*\.deb$/\1/')
-    log "Installing node packages ($NODE_VER) from $PACKAGE_DIR" >&3
+    check_node_dependencies "$PACKAGE_DIR/$NODE_DEB"
   else
+    apt-get update -qq
+    apt-get install -y -qq wget ca-certificates curl gnupg lsb-release gettext-base
+
+    show_progress 5
+
+    show_progress 10
+    check_docker_and_compose
+
     # Setting up repos to access iotech packages
     setup_iotech_apt_key
     if [ "$REPOAUTH" != "" ]; then
@@ -508,9 +546,6 @@ install_node()
     else
       echo "deb [signed-by=$KEYRINGS_DIR/iotech.gpg] https://iotech.jfrog.io/artifactory/debian-release $DIST_NAME main" | sudo tee /etc/apt/sources.list.d/em-iotech.list
     fi
-  fi
-  if [ -n "$PACKAGE_DIR" ]; then
-    check_node_dependencies "$PACKAGE_DIR/$NODE_DEB"
   fi
 
   show_progress 28
