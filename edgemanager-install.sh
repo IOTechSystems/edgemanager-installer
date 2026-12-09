@@ -297,8 +297,8 @@ missing_node_dependencies()
 # Checks quickly whether any of this machine's package sources can be reached. apt can't be relied on for this: its
 # timeouts apply to each connection attempt and it tries every source and address in turn, which takes many minutes
 # on a network that drops traffic, and it exits successfully even when every source failed. Only the connection
-# matters, so an HTTP error still counts as reachable (wget exits 4 only for network failures), and each probe has a
-# hard limit since wget also tries every address of a host.
+# matters, so an HTTP error still counts as reachable, and each probe has a hard limit since wget also tries every
+# address of a host.
 package_sources_reachable()
 {
   # (not -qq, which hides the URIs)
@@ -309,40 +309,74 @@ package_sources_reachable()
   fi
   for HOST_URI in $(echo "$URIS" | sed -En 's#^((https?|ftp)://[^/]*/).*#\1#p' | sort -u); do
     timeout -k 5 15 wget -q --spider --timeout=10 --tries=1 "$HOST_URI"
-    RC=$?
-    if [ $RC -ne 4 ] && [ $RC -ne 124 ]; then
-      return 0
-    fi
+    # A server answered: OK, or an SSL, authentication, protocol or HTTP error
+    case $? in
+      0|5|6|7|8) return 0 ;;
+    esac
   done
   return 1
 }
 
-# Installs packages from the distro's package sources, if the machine can reach them
-# Args: packages
-install_from_package_sources()
+# Sets up apt options for installing the node packages in PACKAGE_DIR, using the directory (and its Packages index) as
+# a local package source, with separate package lists so the machine's own are left alone:
+#   LOCAL_APT_OPTS  - only that source, which needs no network access
+#   SYSTEM_APT_OPTS - that source and the machine's own package sources
+setup_local_package_source()
 {
-  if ! package_sources_reachable; then
-    log "WARNING: Unable to reach this machine's package sources" >&3
-    return
-  fi
-  apt-get update -qq
-  apt-get install -y -qq "$@"
+  APT_TMP=$(mktemp -d)
+  trap 'rm -rf "$APT_TMP"' EXIT
+  mkdir -p "$APT_TMP/parts" "$APT_TMP/lists/partial" "$APT_TMP/system-lists/partial"
+  echo "deb [trusted=yes] file:$PACKAGE_DIR ./" > "$APT_TMP/local.list"
+  { cat /etc/apt/sources.list 2>/dev/null; cat "$APT_TMP/local.list"; } > "$APT_TMP/system.list"
+  LOCAL_APT_OPTS="-o Dir::Etc::SourceList=$APT_TMP/local.list -o Dir::Etc::SourceParts=$APT_TMP/parts"
+  LOCAL_APT_OPTS="$LOCAL_APT_OPTS -o Dir::State::Lists=$APT_TMP/lists -o APT::Sandbox::User=root"
+  SYSTEM_APT_OPTS="-o Dir::Etc::SourceList=$APT_TMP/system.list -o Dir::State::Lists=$APT_TMP/system-lists"
+  SYSTEM_APT_OPTS="$SYSTEM_APT_OPTS -o APT::Sandbox::User=root"
 }
 
-# Checks a node package's dependencies are installed, installing missing ones from the distro's package sources
-# unless only checking, so a node without network access gets a clear error before anything is changed
-# Args: edgemanager-node deb, "check" to only check
-check_node_dependencies()
+# Works out how to install the node packages in PACKAGE_DIR, and checks they can be installed before anything is
+# changed: with the distro packages bundled with them, from a local package source that needs no network access, or
+# if those don't provide everything, from the machine's own package sources too, if it can reach them. Sets NODE_PKG
+# and NODE_APT_OPTS for the install. Packages bundled before distro packages were have no Packages index: then any
+# missing dependencies are installed from the machine's package sources, and NODE_APT_OPTS is left empty.
+# Exits, listing the missing packages, if they can't be installed.
+# Args: "check" to only check, without installing anything
+prepare_node_install()
 {
-  MISSING=$(missing_node_dependencies "$1")
-  if [ -n "$MISSING" ] && [ "$2" != "check" ]; then
-    log "Installing packages required by the node components: $(echo $MISSING)" >&3
-    install_from_package_sources $MISSING
-    MISSING=$(missing_node_dependencies "$1")
+  NODE_PKG="edgemanager-node=$(dpkg-deb -f "$PACKAGE_DIR/$NODE_DEB" Version)"
+  NODE_APT_OPTS=""
+  if [ -f "$PACKAGE_DIR/Packages" ]; then
+    setup_local_package_source
+    apt-get update -qq $LOCAL_APT_OPTS
+    if apt-get install -s -qq $LOCAL_APT_OPTS "$NODE_PKG" > /dev/null; then
+      NODE_APT_OPTS="$LOCAL_APT_OPTS"
+      return
+    fi
   fi
-  if [ -n "$MISSING" ]; then
-    log "Missing packages required by the node components: $(echo $MISSING) - install them, or make a package mirror available, and try again" >&3
-    exit 1
+
+  # The dependencies that aren't installed, or bundled
+  MISSING=""
+  for DEP in $(missing_node_dependencies "$PACKAGE_DIR/$NODE_DEB"); do
+    grep -qx "Package: $DEP" "$PACKAGE_DIR/Packages" 2>/dev/null || MISSING="$MISSING $DEP"
+  done
+  if [ -f "$PACKAGE_DIR/Packages" ] || [ -n "$MISSING" ]; then
+    if ! package_sources_reachable; then
+      if [ -n "$MISSING" ]; then
+        log "Missing packages required by the node components:$MISSING - install them, or make a package mirror available, and try again" >&3
+      else
+        log "Unable to install the node packages from $PACKAGE_DIR, for details see $LOGFILE" >&3
+      fi
+      exit 1
+    fi
+    [ "$1" = "check" ] && return
+    log "Installing packages required by the node components from this machine's package sources" >&3
+    if [ -f "$PACKAGE_DIR/Packages" ]; then
+      apt-get update -qq $SYSTEM_APT_OPTS
+      NODE_APT_OPTS="$SYSTEM_APT_OPTS"
+    else
+      apt-get update -qq
+      apt-get install -y -qq $MISSING
+    fi
   fi
 }
 
@@ -444,7 +478,7 @@ install_node()
       exit 1
     fi
     download_server_packages "$(get_dist_name "$DIST")" "$(get_dist_arch "$ARCH")"
-    check_node_dependencies "$PACKAGE_DIR/$NODE_DEB" check
+    prepare_node_install check
     log "Node packages ($NODE_VER) downloaded to $PACKAGE_DIR" >&3
     exit 0
   fi
@@ -519,7 +553,11 @@ install_node()
     if [ -n "$SERVER_URL" ]; then
       download_server_packages "$DIST_NAME" "$DIST_ARCH"
     else
-      PACKAGE_DIR="$LOCAL_DIR"
+      # Absolute, for use as a local package source
+      if ! PACKAGE_DIR=$(cd "$LOCAL_DIR" 2>/dev/null && pwd); then
+        log "No such directory $LOCAL_DIR" >&3
+        exit 1
+      fi
       verify_package_dir "$PACKAGE_DIR"
       NODE_DEB=$(cd "$PACKAGE_DIR" && ls edgemanager-node-*.deb 2>/dev/null | head -1)
       if [ -z "$NODE_DEB" ]; then
@@ -529,7 +567,7 @@ install_node()
       NODE_VER=$(echo "$NODE_DEB" | sed 's/^edgemanager-node-\(.*\)_[^_]*\.deb$/\1/')
       log "Installing node packages ($NODE_VER) from $PACKAGE_DIR" >&3
     fi
-    check_node_dependencies "$PACKAGE_DIR/$NODE_DEB"
+    prepare_node_install
   else
     apt-get update -qq
     apt-get install -y -qq wget ca-certificates curl gnupg lsb-release gettext-base
@@ -555,8 +593,12 @@ install_node()
   # check if using local file for dev purposes
   echo "FILE = ${FILE}"
   if [ -n "$PACKAGE_DIR" ]; then
-    # Dependencies were checked above, so no package source lookup is needed
-    apt-get install -y "$PACKAGE_DIR"/*.deb
+    # Set up by prepare_node_install above
+    if [ -n "$NODE_APT_OPTS" ]; then
+      apt-get install -y $NODE_APT_OPTS "$NODE_PKG"
+    else
+      apt-get install -y "$PACKAGE_DIR"/*.deb
+    fi
   else
     apt-get update -qq
     if test -f "$FILE" ; then
